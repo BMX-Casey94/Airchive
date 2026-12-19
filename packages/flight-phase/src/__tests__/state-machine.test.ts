@@ -430,4 +430,35 @@ describe("FlightPhaseDetector", () => {
     expect(d.getPhase("AAA111")).toBe(FlightPhase.PARKED);
     expect(d.getPhase("BBB222")).toBe(FlightPhase.CRUISE);
   });
+
+  it("re-seeds phase silently after a long telemetry gap instead of firing a cross-flight transition", () => {
+    const d = new FlightPhaseDetector();
+    const listener = vi.fn();
+    d.onTransition(listener);
+    const icao = "4009C5";
+    const t0 = 1_700_000_000_000;
+
+    // Land and roll into TAXI_IN, then disappear for 76 minutes.
+    d.update(mockTelemetry({ icao, on_ground: false, alt_baro: 500, gs: 135, ts: t0 }));
+    d.update(mockTelemetry({ icao, on_ground: true, alt_baro: 0, gs: 90, ts: t0 + 5_000 }));
+    d.update(mockTelemetry({ icao, on_ground: true, alt_baro: 0, gs: 12, ts: t0 + 15_000 }));
+    expect(d.getPhase(icao)).toBe(FlightPhase.TAXI_IN);
+    listener.mockClear();
+
+    // Reappear airborne 76 minutes later on a new departure.
+    const result = d.updateWithTransitions(
+      mockTelemetry({
+        icao,
+        on_ground: false,
+        alt_baro: 2_500,
+        gs: 185,
+        baro_rate: 1_800,
+        ts: t0 + 76 * 60_000,
+      }),
+    );
+
+    expect(result.phase).toBe(FlightPhase.CLIMB);
+    expect(result.transitions).toHaveLength(0);
+    expect(listener).not.toHaveBeenCalled();
+  });
 });

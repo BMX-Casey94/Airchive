@@ -26,9 +26,24 @@ export interface AlertEngineConfig {
     alertEmailFrom: string;
     alertWebhookUrl: string | undefined;
   };
+  retention: {
+    /** Days to keep INFO and WARNING alerts (0 disables pruning). */
+    infoWarningDays: number;
+    /** Days to keep CRITICAL and EMERGENCY alerts (0 disables pruning). */
+    criticalDays: number;
+  };
+  signalLoss: {
+    warningAfterMs: number;
+    criticalAfterMs: number;
+  };
 }
 
 export function loadConfig(): AlertEngineConfig {
+  const warningSec = Math.max(10, envInt("SIGNAL_LOSS_WARNING_SEC", 90));
+  const criticalSec = Math.max(
+    warningSec + 30,
+    envInt("SIGNAL_LOSS_CRITICAL_SEC", 180),
+  );
   return {
     redis: {
       host: process.env.REDIS_HOST ?? "127.0.0.1",
@@ -46,6 +61,14 @@ export function loadConfig(): AlertEngineConfig {
       alertEmailFrom:
         process.env.ALERT_EMAIL_FROM ?? "alerts@airchive.local",
       alertWebhookUrl: process.env.ALERT_WEBHOOK_URL || undefined,
+    },
+    retention: {
+      infoWarningDays: Math.max(0, envInt("ALERT_RETENTION_DAYS", 30)),
+      criticalDays: Math.max(0, envInt("ALERT_CRITICAL_RETENTION_DAYS", 90)),
+    },
+    signalLoss: {
+      warningAfterMs: warningSec * 1_000,
+      criticalAfterMs: criticalSec * 1_000,
     },
   };
 }

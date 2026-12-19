@@ -7,6 +7,7 @@ import {
   type TelemetryRecord,
 } from "@airchive/types";
 import { insertAlert, type NewAlert } from "@airchive/db";
+import { STALE_STATE_RESET_MS } from "@airchive/flight-phase";
 import { randomUUID } from "node:crypto";
 import { PhaseAnomalyDetector } from "./phase-anomaly.js";
 
@@ -23,6 +24,7 @@ function normaliseIcao(icao: string): string {
 export class AlertRuleEngine {
   private readonly phaseAnomaly = new PhaseAnomalyDetector();
   private readonly lastPhaseByIcao = new Map<string, FlightPhase>();
+  private readonly lastSeenTsByIcao = new Map<string, number>();
 
   constructor(private readonly db: Knex) {}
 
@@ -31,8 +33,16 @@ export class AlertRuleEngine {
     currentPhase: FlightPhase,
   ): Promise<AlertRecord[]> {
     const icao = normaliseIcao(record.icao);
-    const previousPhase = this.lastPhaseByIcao.get(icao) ?? null;
+    const recTs =
+      Number.isFinite(record.ts) && record.ts > 0 ? record.ts : Date.now();
+    const prevTs = this.lastSeenTsByIcao.get(icao);
+    const staleGap =
+      prevTs !== undefined && recTs - prevTs >= STALE_STATE_RESET_MS;
+    const previousPhase = staleGap
+      ? null
+      : (this.lastPhaseByIcao.get(icao) ?? null);
     this.lastPhaseByIcao.set(icao, currentPhase);
+    this.lastSeenTsByIcao.set(icao, recTs);
 
     const candidates: Array<AlertRecord | null> = [
       this.ruleExtremeRoll(record),
@@ -99,7 +109,9 @@ export class AlertRuleEngine {
   ): AlertRecord | null {
     if (record.on_ground) return null;
     const alt = record.alt_baro;
-    if (!Number.isFinite(alt) || alt >= 1000) return null;
+    // Upstream ADS-B clients map a missing `alt_baro` field to 0 even on
+    // partial cruise frames; ignore 0/non-positive values as missing altitude.
+    if (!Number.isFinite(alt) || alt <= 0 || alt >= 1000) return null;
     if (LOW_ALT_PHASE_EXCLUSIONS.has(phase)) return null;
     return this.buildAlert(record, {
       severity: AlertSeverity.WARNING,

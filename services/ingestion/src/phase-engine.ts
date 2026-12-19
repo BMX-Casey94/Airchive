@@ -17,7 +17,11 @@ import {
 } from "@airchive/types";
 import type { AirportLookup } from "@airchive/airports";
 import { haversineDistanceMiles, normaliseAirportIcao } from "@airchive/airports";
-import { expireStaleFlightSessions, getSessionLastPositionTs } from "@airchive/db";
+import {
+  expireStaleFlightSessions,
+  getSessionLastPositionTs,
+  pruneSessionPositions,
+} from "@airchive/db";
 import { createLogger } from "@airchive/logger";
 import { Redis } from "ioredis";
 import type { Knex } from "knex";
@@ -147,6 +151,8 @@ export interface PhaseEngineOptions {
   airportLookup: AirportLookup;
   db: Knex;
   writeRateOverrides?: WriteRateOverrides;
+  /** Days of completed-session breadcrumbs to keep in `session_positions` (0 disables pruning). */
+  sessionPositionsRetentionDays?: number;
 }
 
 export class PhaseEngine {
@@ -161,6 +167,8 @@ export class PhaseEngine {
   private readonly writeRateController: WriteRateController;
 
   private readonly positionRecorder: SessionPositionRecorder;
+
+  private readonly sessionPositionsRetentionMs: number;
 
   private readonly activeSessions = new Map<string, FlightSession>();
 
@@ -200,6 +208,9 @@ export class PhaseEngine {
     this.db = opts.db;
     this.writeRateController = new WriteRateController(opts.writeRateOverrides);
     this.positionRecorder = new SessionPositionRecorder(opts.db);
+    const retentionDays = opts.sessionPositionsRetentionDays ?? 14;
+    this.sessionPositionsRetentionMs =
+      retentionDays > 0 ? retentionDays * 24 * 60 * 60 * 1_000 : 0;
   }
 
   async start(trackedAircraft: string[]): Promise<void> {
@@ -372,6 +383,17 @@ export class PhaseEngine {
     }
 
     const icao = normaliseIcao(record.icao);
+    const recTs =
+      Number.isFinite(record.ts) && record.ts > 0 ? record.ts : Date.now();
+    const prevTs = this.lastFrameTsByIcao.get(icao);
+    if (prevTs !== undefined && recTs - prevTs >= NEW_FLIGHT_GAP_MS) {
+      // FlightPhaseDetector silently re-seeds after a >= 30 minute silence, so
+      // retire any lingering session here and let first-contact resolution
+      // handle the new flight cleanly.
+      await this.retireLingering(icao);
+      this.sessionResolutionDone.delete(icao);
+    }
+
     const { phase, transitions } = this.detectPhaseUpdate(record);
     phaseEngineMessagesTotal.inc();
 
@@ -823,19 +845,40 @@ export class PhaseEngine {
         this.db,
         Date.now() - STALE_SESSION_AFTER_MS,
       );
-      if (expired.length === 0) return;
-      for (const row of expired) {
-        const icao = normaliseIcao(row.aircraft_icao);
-        this.forgetDestState(row.id);
-        if (this.activeSessions.get(icao)?.id === row.id) {
-          this.activeSessions.delete(icao);
-          this.sessionAggs.delete(icao);
-          this.positionRecorder.clearAircraft(icao);
+      if (expired.length > 0) {
+        for (const row of expired) {
+          const icao = normaliseIcao(row.aircraft_icao);
+          this.forgetDestState(row.id);
+          if (this.activeSessions.get(icao)?.id === row.id) {
+            this.activeSessions.delete(icao);
+            this.sessionAggs.delete(icao);
+            this.positionRecorder.clearAircraft(icao);
+          }
         }
+        log.info({ expired: expired.length }, "Expired stale flight sessions");
       }
-      log.info({ expired: expired.length }, "Expired stale flight sessions");
     } catch (err) {
       log.error({ err }, "Stale session sweep failed");
+    }
+
+    if (this.sessionPositionsRetentionMs > 0) {
+      try {
+        const removed = await pruneSessionPositions(
+          this.db,
+          Date.now() - this.sessionPositionsRetentionMs,
+        );
+        if (removed > 0) {
+          log.info(
+            {
+              removed,
+              retentionDays: this.sessionPositionsRetentionMs / (24 * 60 * 60 * 1_000),
+            },
+            "Pruned expired completed-session positions",
+          );
+        }
+      } catch (err) {
+        log.error({ err }, "Session position retention prune failed");
+      }
     }
   }
 

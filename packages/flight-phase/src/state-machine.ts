@@ -26,6 +26,13 @@ const VSI_DESCENT_THRESHOLD = -300;
 const TAXI_GS_KTS = 5;
 /** Airborne initial phase: treat at or above this baro altitude as likely cruise. */
 const CRUISE_INITIAL_ALT_FT = 25_000;
+/**
+ * After this much silence between frames for the same airframe, treat the
+ * incoming observation as a fresh contact rather than a continuous phase
+ * transition from a prior flight (prevents false TAXI_IN -> TAKEOFF / CLIMB
+ * transitions after a turnaround out of coverage).
+ */
+export const STALE_STATE_RESET_MS = 30 * 60_000;
 
 function normaliseIcao(icao: string): string {
   return icao.trim().toUpperCase();
@@ -107,6 +114,15 @@ export class FlightPhaseDetector {
     }
 
     const ts = telemetryTimeMs(record);
+    if (
+      state.lastRecord !== null &&
+      ts - telemetryTimeMs(state.lastRecord) >= STALE_STATE_RESET_MS
+    ) {
+      state = createStateFromFirstRecord(record);
+      this.states.set(icao, state);
+      return { phase: state.currentPhase, transitions };
+    }
+
     const onGround = !!record.on_ground;
     const wasOnGround = state.lastOnGround;
     const gs = sanitizeGs(record);

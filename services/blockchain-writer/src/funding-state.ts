@@ -5,6 +5,7 @@ import type { Redis } from "ioredis";
 import { AlertSeverity } from "@airchive/types";
 import {
   getFundingState,
+  getPendingWriteCount,
   getPreservedWriteCount,
   insertAlert,
   TREASURY_SCOPE,
@@ -199,11 +200,16 @@ export class FundingStateMachine {
 
   /**
    * True while recovery is running, or while a preserved outage backlog is
-   * still shielded. Prune and purge consult this so leaving RECOVERING does
-   * not start deleting rows the retry loop has not broadcast yet.
+   * actively shielded during funded operation (`HEALTHY` / `LOW`).
+   *
+   * Never pauses while `DRY`: an unfunded treasury cannot drain the backlog, so
+   * holding prune off during a multi-day `DRY` state disables the retention cap
+   * and lets `pending_writes` fill the disk.
    */
   pausesBacklogMaintenance(): boolean {
-    return this.recoveryInFlight || this.backlogShield || this.isRecovering();
+    if (this.recoveryInFlight || this.isRecovering()) return true;
+    if (this.isDry()) return false;
+    return this.backlogShield;
   }
 
   async tick(): Promise<void> {
@@ -776,10 +782,7 @@ export class FundingStateMachine {
   }
 
   private async pendingWriteCount(): Promise<number> {
-    const row = await this.db("pending_writes")
-      .count<{ count: string | number }>("* as count")
-      .first();
-    return Number(row?.count ?? 0);
+    return getPendingWriteCount(this.db);
   }
 
   private async persist(

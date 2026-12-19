@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { getDb } from "@airchive/db";
+import { getDb, getFastTableCount } from "@airchive/db";
 import { AlertSeverity } from "@airchive/types";
 
 type CountRow = { total: string | number } | undefined;
@@ -53,15 +53,23 @@ export async function alertRoutes(app: FastifyInstance): Promise<void> {
       countQuery = countQuery.where({ acknowledged: ack });
     }
 
-    const [rows, countResult] = await Promise.all([
+    const hasFilters = Boolean(
+      icao || severity || request.query.acknowledged !== undefined,
+    );
+
+    const [rows, total] = await Promise.all([
       query,
-      countQuery.count("* as total").first() as Promise<CountRow>,
+      hasFilters
+        ? (countQuery.count("* as total").first() as Promise<CountRow>).then((r) =>
+            Number(r?.total ?? 0),
+          )
+        : getFastTableCount(db, "alerts"),
     ]);
 
     return reply.send({
       success: true,
       data: rows,
-      pagination: { limit, offset, total: Number(countResult?.total ?? 0) },
+      pagination: { limit, offset, total },
     });
   });
 

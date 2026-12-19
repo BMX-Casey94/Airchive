@@ -5,7 +5,13 @@ import {
   type PhaseTransition,
   type TelemetryRecord,
 } from "@airchive/types";
-import { closeDb, getDb, insertAlert, type NewAlert } from "@airchive/db";
+import {
+  closeDb,
+  getDb,
+  insertAlert,
+  pruneOldAlerts,
+  type NewAlert,
+} from "@airchive/db";
 import { createLogger } from "@airchive/logger";
 import { FlightPhaseDetector } from "@airchive/flight-phase";
 import { loadConfig } from "./config.js";
@@ -24,6 +30,8 @@ const log = createLogger({ service: "alert-engine" });
 const SYSTEM_ALERT_CHANNEL = "alerts";
 /** Bounded so a long-running process cannot accumulate ids indefinitely. */
 const DISPATCHED_ALERT_MEMORY = 500;
+const ALERT_PRUNE_INTERVAL_MS = 15 * 60_000;
+const DAY_MS = 24 * 60 * 60 * 1_000;
 
 let running = true;
 
@@ -146,7 +154,10 @@ async function main(): Promise<void> {
   const ruleEngine = new AlertRuleEngine(db);
   const phaseAnomaly = new PhaseAnomalyDetector();
   const notifier = new AlertNotifier(log, config.notifications);
-  const signalMonitor = new SignalLossMonitor(config.trackedAircraft);
+  const signalMonitor = new SignalLossMonitor(
+    config.trackedAircraft,
+    config.signalLoss,
+  );
 
   const redisOpts = {
     host: config.redis.host,
@@ -231,6 +242,38 @@ async function main(): Promise<void> {
     })();
   });
 
+  let alertPruneTimer: ReturnType<typeof setInterval> | null = null;
+  const runAlertRetentionPrune = async (): Promise<void> => {
+    if (!running) return;
+    const { infoWarningDays, criticalDays } = config.retention;
+    if (infoWarningDays <= 0 && criticalDays <= 0) return;
+    try {
+      const now = Date.now();
+      const removed = await pruneOldAlerts(db, {
+        infoWarningBefore:
+          infoWarningDays > 0 ? new Date(now - infoWarningDays * DAY_MS) : undefined,
+        allBefore:
+          criticalDays > 0 ? new Date(now - criticalDays * DAY_MS) : undefined,
+      });
+      if (removed > 0) {
+        log.info(
+          { removed, infoWarningDays, criticalDays },
+          "Pruned expired alerts",
+        );
+      }
+    } catch (err) {
+      log.error({ err }, "Alert retention prune failed");
+    }
+  };
+
+  if (config.retention.infoWarningDays > 0 || config.retention.criticalDays > 0) {
+    alertPruneTimer = setInterval(() => {
+      void runAlertRetentionPrune();
+    }, ALERT_PRUNE_INTERVAL_MS);
+    alertPruneTimer.unref?.();
+    void runAlertRetentionPrune();
+  }
+
   async function handleRedisMessage(
     channel: string,
     message: string,
@@ -253,8 +296,9 @@ async function main(): Promise<void> {
     if (channel.startsWith("telemetry:")) {
       const record = parseTelemetry(message, tr);
       if (record === null) return;
-      sig.recordSeen(record.icao);
       const phase = detector.update(record);
+      const isParked = phase === FlightPhase.PARKED && record.on_ground === true;
+      sig.recordSeen(record.icao, isParked);
       const alerts = await engine.evaluate(record, phase);
       for (const a of alerts) {
         await publishAlert(a);
@@ -283,6 +327,10 @@ async function main(): Promise<void> {
     running = false;
     log.info({ signal }, "Shutting down");
     signalMonitor.stop();
+    if (alertPruneTimer) {
+      clearInterval(alertPruneTimer);
+      alertPruneTimer = null;
+    }
     await subscriber.quit().catch(() => {});
     await redis.quit().catch(() => {});
     await closeDb();

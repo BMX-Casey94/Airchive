@@ -491,28 +491,337 @@ export async function coalescePendingTelemetryWrites(db: Knex): Promise<number> 
     .delete();
 }
 
+const DEFAULT_PRUNE_BATCH_SIZE = 25_000;
+const DEFAULT_PRUNE_MAX_BATCHES = 20;
+
 /**
- * Ages out an outage backlog. Without a ceiling an unattended dry treasury
- * would accumulate roughly a million rows a day at the measured write rate,
- * so the oldest are dropped once they fall outside the retention window —
- * the newest telemetry is the part still worth broadcasting.
+ * Ages out an outage backlog in bounded PK batches so millions of expired rows
+ * never hit `statement_timeout` or hold long locks. Uses the partial index
+ * `pending_writes_preserved_created_idx`.
  */
 export async function prunePreservedWrites(
   db: Knex,
   olderThan: Date,
+  batchSize = DEFAULT_PRUNE_BATCH_SIZE,
+  maxBatches = DEFAULT_PRUNE_MAX_BATCHES,
 ): Promise<number> {
-  return db("pending_writes")
-    .where({ preserved: true })
-    .where("created_at", "<", olderThan)
-    .delete();
+  if (typeof db.raw !== "function") {
+    return db("pending_writes")
+      .where({ preserved: true })
+      .where("created_at", "<", olderThan)
+      .delete();
+  }
+
+  let totalDeleted = 0;
+  for (let i = 0; i < maxBatches; i += 1) {
+    const result = await db.raw<{ rowCount?: number; rows?: Array<{ deleted: string | number }> }>(
+      `WITH doomed AS (
+         SELECT id
+           FROM pending_writes
+          WHERE preserved = true
+            AND created_at < ?
+          ORDER BY created_at ASC
+          LIMIT ?
+       ),
+       deleted AS (
+         DELETE FROM pending_writes pw
+          USING doomed
+          WHERE pw.id = doomed.id
+         RETURNING pw.id
+       )
+       SELECT count(*)::int AS deleted FROM deleted`,
+      [olderThan, batchSize],
+    );
+    const deleted = Number(result.rows?.[0]?.deleted ?? result.rowCount ?? 0);
+    totalDeleted += deleted;
+    if (deleted < batchSize) break;
+  }
+  return totalDeleted;
+}
+
+/**
+ * Prunes `session_positions` rows older than `cutoffEpochMs` belonging to
+ * completed flight sessions (`ended_at IS NOT NULL`) in bounded primary-key
+ * batches. When the oldest live row is already inside the retention window,
+ * this returns in O(1) via a single primary-key lookup.
+ */
+export async function pruneSessionPositions(
+  db: Knex,
+  cutoffEpochMs: number,
+  batchSize = DEFAULT_PRUNE_BATCH_SIZE,
+  maxBatches = 10,
+): Promise<number> {
+  if (typeof db.raw !== "function") return 0;
+
+  const oldestRes = await db.raw<{ rows: Array<{ id: string | number; ts: string | number }> }>(
+    `SELECT id, ts
+       FROM session_positions
+      ORDER BY id ASC
+      LIMIT 1`,
+  );
+  const oldest = oldestRes.rows?.[0];
+  if (!oldest || Number(oldest.ts) >= cutoffEpochMs) {
+    return 0;
+  }
+
+  let cursorId = Number(oldest.id) - 1;
+  let totalDeleted = 0;
+
+  for (let i = 0; i < maxBatches; i += 1) {
+    const res = await db.raw<{
+      rows: Array<{
+        deleted_count: string | number;
+        max_id: string | number | null;
+        max_ts: string | number | null;
+        scanned_count: string | number;
+      }>;
+    }>(
+      `WITH window_rows AS (
+         SELECT id, flight_id, ts
+           FROM session_positions
+          WHERE id > ?
+          ORDER BY id ASC
+          LIMIT ?
+       ),
+       doomed AS (
+         SELECT w.id
+           FROM window_rows w
+           JOIN flight_sessions fs ON fs.id = w.flight_id
+          WHERE w.ts < ?
+            AND fs.ended_at IS NOT NULL
+       ),
+       deleted AS (
+         DELETE FROM session_positions sp
+          USING doomed
+          WHERE sp.id = doomed.id
+         RETURNING sp.id
+       )
+       SELECT
+         (SELECT count(*)::int FROM deleted) AS deleted_count,
+         (SELECT max(id)::bigint FROM window_rows) AS max_id,
+         (SELECT max(ts)::bigint FROM window_rows) AS max_ts,
+         (SELECT count(*)::int FROM window_rows) AS scanned_count`,
+      [cursorId, batchSize, cutoffEpochMs],
+    );
+
+    const row = res.rows?.[0];
+    if (!row) break;
+    const deleted = Number(row.deleted_count ?? 0);
+    const scanned = Number(row.scanned_count ?? 0);
+    totalDeleted += deleted;
+
+    if (scanned < batchSize || row.max_id === null) break;
+    cursorId = Number(row.max_id);
+    if (row.max_ts !== null && Number(row.max_ts) >= cutoffEpochMs) break;
+  }
+
+  return totalDeleted;
+}
+
+export interface PruneAlertsOptions {
+  /** Delete INFO and WARNING alerts created before this timestamp. */
+  infoWarningBefore?: Date;
+  /** Delete alerts of any severity created before this timestamp. */
+  allBefore?: Date;
+  batchSize?: number;
+  maxBatches?: number;
+}
+
+/**
+ * Ages out historical alerts in bounded batches using `alerts_created_at_idx`.
+ */
+export async function pruneOldAlerts(
+  db: Knex,
+  options: PruneAlertsOptions,
+): Promise<number> {
+  if (typeof db.raw !== "function") return 0;
+
+  const batchSize = options.batchSize ?? 10_000;
+  const maxBatches = options.maxBatches ?? 10;
+  let totalDeleted = 0;
+
+  if (options.allBefore) {
+    for (let i = 0; i < maxBatches; i += 1) {
+      const res = await db.raw<{ rows: Array<{ deleted: string | number }> }>(
+        `WITH doomed AS (
+           SELECT id
+             FROM alerts
+            WHERE created_at < ?
+            ORDER BY created_at ASC
+            LIMIT ?
+         ),
+         deleted AS (
+           DELETE FROM alerts a
+            USING doomed
+            WHERE a.id = doomed.id
+           RETURNING a.id
+         )
+         SELECT count(*)::int AS deleted FROM deleted`,
+        [options.allBefore, batchSize],
+      );
+      const deleted = Number(res.rows?.[0]?.deleted ?? 0);
+      totalDeleted += deleted;
+      if (deleted < batchSize) break;
+    }
+  }
+
+  if (options.infoWarningBefore) {
+    for (let i = 0; i < maxBatches; i += 1) {
+      const res = await db.raw<{ rows: Array<{ deleted: string | number }> }>(
+        `WITH doomed AS (
+           SELECT id
+             FROM alerts
+            WHERE created_at < ?
+              AND severity IN ('INFO', 'WARNING')
+            ORDER BY created_at ASC
+            LIMIT ?
+         ),
+         deleted AS (
+           DELETE FROM alerts a
+            USING doomed
+            WHERE a.id = doomed.id
+           RETURNING a.id
+         )
+         SELECT count(*)::int AS deleted FROM deleted`,
+        [options.infoWarningBefore, batchSize],
+      );
+      const deleted = Number(res.rows?.[0]?.deleted ?? 0);
+      totalDeleted += deleted;
+      if (deleted < batchSize) break;
+    }
+  }
+
+  return totalDeleted;
+}
+
+export type FastCountTable =
+  | "pending_writes"
+  | "alerts"
+  | "tx_results"
+  | "session_positions";
+
+const FAST_COUNT_ORDER_BY: Record<FastCountTable, string> = {
+  pending_writes: "id",
+  alerts: "created_at",
+  tx_results: "created_at",
+  session_positions: "id",
+};
+
+const DEFAULT_EXACT_COUNT_THRESHOLD = 10_000;
+
+async function readRelationEstimatedRows(
+  db: Knex,
+  relationName: string,
+): Promise<number | null> {
+  const result = await db.raw<{ rows: Array<{ est: string | number | null }> }>(
+    `SELECT c.reltuples::bigint AS est
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = current_schema()
+        AND c.relname = ?
+      LIMIT 1`,
+    [relationName],
+  );
+  const raw = result.rows?.[0]?.est;
+  if (raw === undefined || raw === null) return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Returns an exact row count for small tables (`<= exactThreshold`) and falls
+ * back to PostgreSQL's O(1) `pg_class.reltuples` catalogue estimate for large
+ * tables so dashboard polls and healthchecks never trigger multi-gigabyte
+ * `COUNT(*)` sequential scans.
+ */
+export async function getFastTableCount(
+  db: Knex,
+  table: FastCountTable,
+  exactThreshold = DEFAULT_EXACT_COUNT_THRESHOLD,
+): Promise<number> {
+  const orderBy = FAST_COUNT_ORDER_BY[table];
+  if (!orderBy) {
+    throw new Error(`Unsupported table for fast count: ${String(table)}`);
+  }
+
+  if (typeof db.raw !== "function") {
+    const row = await db(table)
+      .count<{ count: string | number }>("* as count")
+      .first();
+    return Number(row?.count ?? 0);
+  }
+
+  const est = await readRelationEstimatedRows(db, table);
+  if (est !== null && est > exactThreshold) {
+    return est;
+  }
+
+  const sampleLimit = exactThreshold + 1;
+  const bounded = await db.raw<{ rows: Array<{ total: string | number }> }>(
+    `SELECT count(*)::bigint AS total
+       FROM (
+         SELECT 1
+           FROM ??
+          ORDER BY ?? DESC
+          LIMIT ?
+       ) AS bounded_sample`,
+    [table, orderBy, sampleLimit],
+  );
+  const sample = Number(bounded.rows?.[0]?.total ?? 0);
+  if (sample > exactThreshold) {
+    return Math.max(sample, Math.max(0, est ?? 0));
+  }
+  return sample;
 }
 
 export async function getPreservedWriteCount(db: Knex): Promise<number> {
-  const row = await db("pending_writes")
-    .where({ preserved: true })
-    .count<{ count: string | number }>("* as count")
-    .first();
-  return Number(row?.count ?? 0);
+  if (typeof db.raw !== "function") {
+    const row = await db("pending_writes")
+      .where({ preserved: true })
+      .count<{ count: string | number }>("* as count")
+      .first();
+    return Number(row?.count ?? 0);
+  }
+
+  // Probe existence via the partial index `pending_writes_preserved_created_idx`
+  // backward from the newest row so clearing the backlog always reports 0
+  // immediately, even before ANALYZE refreshes pg_class.reltuples.
+  const exists = await db.raw<{ rows: Array<Record<string, unknown>> }>(
+    `SELECT 1
+       FROM pending_writes
+      WHERE preserved = true
+      ORDER BY created_at DESC
+      LIMIT 1`,
+  );
+  if (!exists.rows || exists.rows.length === 0) {
+    return 0;
+  }
+
+  const est = await readRelationEstimatedRows(
+    db,
+    "pending_writes_preserved_created_idx",
+  );
+  if (est !== null && est > DEFAULT_EXACT_COUNT_THRESHOLD) {
+    return est;
+  }
+
+  const sampleLimit = DEFAULT_EXACT_COUNT_THRESHOLD + 1;
+  const bounded = await db.raw<{ rows: Array<{ total: string | number }> }>(
+    `SELECT count(*)::bigint AS total
+       FROM (
+         SELECT 1
+           FROM pending_writes
+          WHERE preserved = true
+          ORDER BY created_at DESC
+          LIMIT ?
+       ) AS bounded_sample`,
+    [sampleLimit],
+  );
+  const sample = Number(bounded.rows?.[0]?.total ?? 0);
+  if (sample > DEFAULT_EXACT_COUNT_THRESHOLD) {
+    return Math.max(sample, Math.max(0, est ?? 0));
+  }
+  return sample;
 }
 
 export async function getPendingWrites(
@@ -526,12 +835,7 @@ export async function getPendingWrites(
 }
 
 export async function getPendingWriteCount(db: Knex): Promise<number> {
-  const row = await db("pending_writes")
-    .count<{ count: string | number }>("* as count")
-    .first();
-  const n = row?.count;
-  if (n === undefined || n === null) return 0;
-  return typeof n === "number" ? n : Number(n);
+  return getFastTableCount(db, "pending_writes");
 }
 
 export async function markWriteRetried(

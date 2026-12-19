@@ -44,10 +44,23 @@ const RETRY_INTERVAL_MS = 2_500;
  * How much of an outage backlog is kept. Beyond this the oldest deferred
  * telemetry is dropped: at the measured write rate a dry treasury accrues
  * around a million rows a day, and an unattended outage must not be able to
- * fill the disk.
+ * fill the disk. Configurable via `PENDING_WRITES_PRESERVED_RETENTION_HOURS`
+ * (set to `0` to disable automatic pruning).
  */
-const PRESERVED_RETENTION_MS = 24 * 60 * 60 * 1_000;
+const DEFAULT_PRESERVED_RETENTION_HOURS = 24;
 const PRUNE_INTERVAL_MS = 5 * 60_000;
+
+function resolvePreservedRetentionMs(): number {
+  const raw = process.env.PENDING_WRITES_PRESERVED_RETENTION_HOURS;
+  if (raw === undefined || raw.trim() === "") {
+    return DEFAULT_PRESERVED_RETENTION_HOURS * 60 * 60 * 1_000;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return DEFAULT_PRESERVED_RETENTION_HOURS * 60 * 60 * 1_000;
+  }
+  return parsed * 60 * 60 * 1_000;
+}
 const RETRY_BATCH_SIZE = 100;
 const RETRY_MAX_PARALLEL_AIRCRAFT = 12;
 const RETRY_CONCURRENCY_DIVISOR = 4;
@@ -226,12 +239,15 @@ export class WriteBuffer {
       return 0;
     }
 
-    const cutoff = new Date(Date.now() - PRESERVED_RETENTION_MS);
+    const retentionMs = resolvePreservedRetentionMs();
+    if (retentionMs <= 0) return 0;
+
+    const cutoff = new Date(Date.now() - retentionMs);
     const removed = await prunePreservedWrites(this.db, cutoff);
     if (removed > 0) {
       await this.syncPendingGauge();
       log.warn(
-        { removed, retentionHours: PRESERVED_RETENTION_MS / 3_600_000 },
+        { removed, retentionHours: retentionMs / 3_600_000 },
         "Dropped preserved writes beyond the retention window — "
           + "these telemetry samples will not reach the chain",
       );

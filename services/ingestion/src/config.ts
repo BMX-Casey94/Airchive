@@ -23,6 +23,8 @@ export interface IngestionConfig {
     port: number;
     password: string | undefined;
   };
+  /** Days of completed-session breadcrumbs retained in `session_positions` (0 disables pruning). */
+  sessionPositionsRetentionDays: number;
 }
 
 export function getConfig(): IngestionConfig {
@@ -62,6 +64,10 @@ export function getConfig(): IngestionConfig {
       port: envInt("REDIS_PORT", 6379),
       password: process.env.REDIS_PASSWORD || undefined,
     },
+    sessionPositionsRetentionDays: Math.max(
+      0,
+      envInt("SESSION_POSITIONS_RETENTION_DAYS", 14),
+    ),
   };
 }
 

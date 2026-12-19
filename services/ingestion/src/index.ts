@@ -160,7 +160,13 @@ async function main(): Promise<void> {
   const lastIdentityFingerprint = new Map<string, string>();
 
   const writeRateOverrides = loadWriteRateOverrides();
-  phaseEngine = new PhaseEngine({ redis, airportLookup: airports, db, writeRateOverrides });
+  phaseEngine = new PhaseEngine({
+    redis,
+    airportLookup: airports,
+    db,
+    writeRateOverrides,
+    sessionPositionsRetentionDays: config.sessionPositionsRetentionDays,
+  });
   try {
     await phaseEngine.start(trackedAircraft);
   } catch (err) {

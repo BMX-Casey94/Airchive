@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   getFundingState: vi.fn(),
   upsertFundingState: vi.fn(),
   insertAlert: vi.fn(),
+  getPendingWriteCount: vi.fn(),
   getPreservedWriteCount: vi.fn(),
   getFundingUtxoBalance: vi.fn(),
   getFundingUtxoCount: vi.fn(),
@@ -21,6 +22,7 @@ vi.mock("@airchive/db", () => ({
   getFundingState: mocks.getFundingState,
   upsertFundingState: mocks.upsertFundingState,
   insertAlert: mocks.insertAlert,
+  getPendingWriteCount: mocks.getPendingWriteCount,
   getPreservedWriteCount: mocks.getPreservedWriteCount,
   getFundingUtxoBalance: mocks.getFundingUtxoBalance,
   getFundingUtxoCount: mocks.getFundingUtxoCount,
@@ -114,6 +116,7 @@ describe("FundingStateMachine recovery", () => {
 
   function build(preserved: number, pending = preserved): void {
     mocks.getFundingState.mockResolvedValue(fundingRow("RECOVERING"));
+    mocks.getPendingWriteCount.mockResolvedValue(pending);
     mocks.getPreservedWriteCount.mockResolvedValue(preserved);
     mocks.upsertFundingState.mockResolvedValue(undefined);
     mocks.insertAlert.mockResolvedValue(undefined);
@@ -216,6 +219,44 @@ describe("FundingStateMachine recovery", () => {
     expect(machine.pausesBacklogMaintenance()).toBe(true);
     expect(machine.snapshot()?.backlogShield).toBe(true);
     expect(persistedUpdates().some((update) => update.details?.backlogShield === true)).toBe(true);
+  });
+
+  it("allows preserved backlog pruning while DRY even if backlogShield was previously set", async () => {
+    mocks.getFundingState.mockResolvedValue(
+      fundingRow("DRY", { backlogShield: true }),
+    );
+    mocks.getPendingWriteCount.mockResolvedValue(500_000);
+    mocks.getPreservedWriteCount.mockResolvedValue(500_000);
+    mocks.upsertFundingState.mockResolvedValue(undefined);
+    mocks.insertAlert.mockResolvedValue(undefined);
+
+    const dryFundingUtxos = {
+      getBalance: vi.fn(async () => ({ balance: 40_000, count: 1 })),
+      reconcile: vi.fn(async () => true),
+      consolidateIfFragmented: vi.fn(async () => 0),
+      splitIfNeeded: vi.fn(async () => 0),
+    } as unknown as FundingUtxoManager;
+
+    const autoRefill = {
+      checkAll: vi.fn(async () => undefined),
+      resetTreasuryBackoff: vi.fn(),
+      getDryAircraftCount: () => 250,
+    } as unknown as AutoRefillMonitor;
+
+    machine = new FundingStateMachine(
+      pendingDb(500_000),
+      testConfig(),
+      dryFundingUtxos,
+      autoRefill,
+      {} as Broadcaster,
+      null,
+    );
+
+    await machine.start();
+
+    expect(machine.isDry()).toBe(true);
+    expect(machine.snapshot()?.backlogShield).toBe(true);
+    expect(machine.pausesBacklogMaintenance()).toBe(false);
   });
 });
 
